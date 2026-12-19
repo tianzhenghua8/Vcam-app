@@ -5,11 +5,28 @@
 #import "MediaManager.h"
 
 // ============================================================================
+// MARK: - 触摸穿透窗口（解决屏幕无法滑动和点击的问题）
+// ============================================================================
+
+@interface VCamPassthroughWindow : UIWindow
+@end
+
+@implementation VCamPassthroughWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hitView = [super hitTest:point withEvent:event];
+    if (hitView == self || hitView == self.rootViewController.view) {
+        return nil; // 空白区域直接放行给底层 App
+    }
+    return hitView;
+}
+@end
+
+// ============================================================================
 // MARK: - 全局状态
 // ============================================================================
 
 static BOOL g_vcamEnabled = NO;
-static UIWindow *g_overlayWindow = nil;
+static VCamPassthroughWindow *g_overlayWindow = nil;
 static UIButton *g_floatButton = nil;
 
 // ============================================================================
@@ -55,7 +72,7 @@ static void setupFloatButton() {
         initWithTarget:g_floatButton action:@selector(handleTap:)];
     [g_floatButton addGestureRecognizer:tap];
     
-    g_overlayWindow = [[UIWindow alloc] initWithFrame:screen];
+    g_overlayWindow = [[VCamPassthroughWindow alloc] initWithFrame:screen];
     g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
     g_overlayWindow.hidden = NO;
     g_overlayWindow.backgroundColor = [UIColor clearColor];
@@ -92,10 +109,18 @@ static UIViewController *findTopViewController(void) {
     for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
         if (scene.activationState == UISceneActivationStateForegroundActive) {
             for (UIWindow *w in scene.windows) {
-                if (w.isKeyWindow) {
+                if (w != g_overlayWindow && w.isKeyWindow) {
                     topVC = w.rootViewController;
                     break;
                 }
+            }
+        }
+    }
+    if (!topVC) {
+        for (UIWindow *w in [UIApplication sharedApplication].windows) {
+            if (w != g_overlayWindow && w.rootViewController) {
+                topVC = w.rootViewController;
+                break;
             }
         }
     }
@@ -243,17 +268,4 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
 %ctor {
     @autoreleasepool {
         g_pickerDelegate = [[VCamImagePickerControllerDelegate alloc] init];
-        
-        NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-        if (![bundleID isEqualToString:@"com.apple.springboard"]) {
-            %init(VCamHooks);
-        }
-        
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), 
-            dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    setupFloatButton();
-                }
-            });
-    }
-}
+
