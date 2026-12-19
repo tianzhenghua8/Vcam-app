@@ -4,10 +4,6 @@
 #import <substrate.h>
 #import "MediaManager.h"
 
-// ============================================================================
-// MARK: - 触摸穿透窗口（解决屏幕无法滑动和点击的问题）
-// ============================================================================
-
 @interface VCamPassthroughWindow : UIWindow
 @end
 
@@ -15,23 +11,15 @@
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
     if (hitView == self || hitView == self.rootViewController.view) {
-        return nil; // 空白区域直接放行给底层 App
+        return nil;
     }
     return hitView;
 }
 @end
 
-// ============================================================================
-// MARK: - 全局状态
-// ============================================================================
-
 static BOOL g_vcamEnabled = NO;
 static VCamPassthroughWindow *g_overlayWindow = nil;
 static UIButton *g_floatButton = nil;
-
-// ============================================================================
-// MARK: - 悬浮按钮 UI
-// ============================================================================
 
 @interface VCamFloatButton : UIButton
 @property (nonatomic, assign) CGPoint initialCenter;
@@ -82,7 +70,6 @@ static void setupFloatButton() {
     [rootVC.view addSubview:g_floatButton];
     g_overlayWindow.rootViewController = rootVC;
     
-    // Register selectors on the button class
     class_addMethod([g_floatButton class], @selector(handlePan:), 
                     (IMP)handlePanGesture, "v@:@");
     class_addMethod([g_floatButton class], @selector(handleTap:), 
@@ -210,10 +197,6 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
     [topVC presentViewController:alert animated:YES completion:nil];
 }
 
-// ============================================================================
-// MARK: - Hook AVCaptureSession / Video Output
-// ============================================================================
-
 %group VCamHooks
 
 %hook AVCaptureSession
@@ -228,7 +211,6 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
 }
 %end
 
-// Intercept frame delegate callback -> substitute with fake frames
 %hook NSObject
 - (void)captureOutput:(AVCaptureOutput *)output 
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer 
@@ -259,13 +241,22 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
 }
 %end
 
-%end // VCamHooks group
-
-// ============================================================================
-// MARK: - Constructor
-// ============================================================================
+%end
 
 %ctor {
     @autoreleasepool {
         g_pickerDelegate = [[VCamImagePickerControllerDelegate alloc] init];
-
+        
+        NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
+        if (![bundleID isEqualToString:@"com.apple.springboard"]) {
+            %init(VCamHooks);
+        }
+        
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), 
+            dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    setupFloatButton();
+                }
+            });
+    }
+}
