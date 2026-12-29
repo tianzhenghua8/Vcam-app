@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
+#import <objc/runtime.h>
 #import <substrate.h>
 #import "MediaManager.h"
 
@@ -20,11 +21,10 @@
 static BOOL g_vcamEnabled = NO;
 static VCamPassthroughWindow *g_overlayWindow = nil;
 static UIButton *g_floatButton = nil;
+static NSMutableSet *g_hookedClasses = nil;
 
 @interface VCamFloatButton : UIButton
-@property (nonatomic, assign) CGPoint initialCenter;
 @end
-
 @implementation VCamFloatButton
 @end
 
@@ -32,14 +32,37 @@ static void setupFloatButton(void);
 static void handlePanGesture(UIPanGestureRecognizer *gesture);
 static void handleTapGesture(UITapGestureRecognizer *gesture);
 
+static UIWindowScene *getActiveWindowScene(void) {
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] &&
+            scene.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    return nil;
+}
+
 static void setupFloatButton() {
     if (g_floatButton) return;
+    
+    UIWindowScene *activeScene = getActiveWindowScene();
+    if (!activeScene) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            setupFloatButton();
+        });
+        return;
+    }
     
     CGFloat btnSize = 50;
     CGRect screen = [UIScreen mainScreen].bounds;
     
     g_floatButton = [VCamFloatButton buttonWithType:UIButtonTypeSystem];
-    g_floatButton.frame = CGRectMake(screen.size.width - btnSize - 15, 100, btnSize, btnSize);
+    g_floatButton.frame = CGRectMake(screen.size.width - btnSize - 15, 120, btnSize, btnSize);
     g_floatButton.layer.cornerRadius = btnSize / 2.0;
     g_floatButton.layer.shadowColor = [UIColor blackColor].CGColor;
     g_floatButton.layer.shadowOffset = CGSizeMake(0, 2);
@@ -60,7 +83,8 @@ static void setupFloatButton() {
         initWithTarget:g_floatButton action:@selector(handleTap:)];
     [g_floatButton addGestureRecognizer:tap];
     
-    g_overlayWindow = [[VCamPassthroughWindow alloc] initWithFrame:screen];
+    g_overlayWindow = [[VCamPassthroughWindow alloc] initWithWindowScene:activeScene];
+    g_overlayWindow.frame = screen;
     g_overlayWindow.windowLevel = UIWindowLevelAlert + 100;
     g_overlayWindow.hidden = NO;
     g_overlayWindow.backgroundColor = [UIColor clearColor];
@@ -70,10 +94,8 @@ static void setupFloatButton() {
     [rootVC.view addSubview:g_floatButton];
     g_overlayWindow.rootViewController = rootVC;
     
-    class_addMethod([g_floatButton class], @selector(handlePan:), 
-                    (IMP)handlePanGesture, "v@:@");
-    class_addMethod([g_floatButton class], @selector(handleTap:), 
-                    (IMP)handleTapGesture, "v@:@");
+    class_addMethod([g_floatButton class], @selector(handlePan:), (IMP)handlePanGesture, "v@:@");
+    class_addMethod([g_floatButton class], @selector(handleTap:), (IMP)handleTapGesture, "v@:@");
 }
 
 static void handlePanGesture(UIPanGestureRecognizer *gesture) {
@@ -93,21 +115,12 @@ static void handlePanGesture(UIPanGestureRecognizer *gesture) {
 
 static UIViewController *findTopViewController(void) {
     UIViewController *topVC = nil;
-    for (UIWindowScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (scene.activationState == UISceneActivationStateForegroundActive) {
-            for (UIWindow *w in scene.windows) {
-                if (w != g_overlayWindow && w.isKeyWindow) {
-                    topVC = w.rootViewController;
-                    break;
-                }
-            }
-        }
-    }
-    if (!topVC) {
-        for (UIWindow *w in [UIApplication sharedApplication].windows) {
-            if (w != g_overlayWindow && w.rootViewController) {
+    UIWindowScene *scene = getActiveWindowScene();
+    if (scene) {
+        for (UIWindow *w in scene.windows) {
+            if (w != g_overlayWindow && !w.hidden && w.rootViewController) {
                 topVC = w.rootViewController;
-                break;
+                if (w.isKeyWindow) break;
             }
         }
     }
@@ -161,7 +174,6 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
     
     [alert addAction:[UIAlertAction actionWithTitle:@"选择视频" 
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        
         if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypeSavedPhotosAlbum]) {
             return;
         }
@@ -197,46 +209,36 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
     [topVC presentViewController:alert animated:YES completion:nil];
 }
 
-%group VCamHooks
+// 动态 Hook 真实相机 Delegate 的方法
+static void (*orig_didOutputSampleBuffer)(id, SEL, AVCaptureOutput *, CMSampleBufferRef, AVCaptureConnection *);
 
-%hook AVCaptureSession
-- (void)startRunning { %orig; }
-- (void)stopRunning { %orig; }
-%end
-
-%hook AVCaptureVideoDataOutput
-- (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate 
-                          queue:(dispatch_queue_t)queue {
-    %orig;
-}
-%end
-
-%hook NSObject
-- (void)captureOutput:(AVCaptureOutput *)output 
-    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer 
-           fromConnection:(AVCaptureConnection *)connection {
-    
+static void hooked_didOutputSampleBuffer(id self, SEL _cmd, AVCaptureOutput *output, CMSampleBufferRef sampleBuffer, AVCaptureConnection *connection) {
     if (g_vcamEnabled && [[MediaManager sharedManager] isRunning]) {
         CMSampleBufferRef fakeFrame = [[MediaManager sharedManager] nextVideoFrame];
         if (fakeFrame) {
-            %orig(output, fakeFrame, connection);
+            orig_didOutputSampleBuffer(self, _cmd, output, fakeFrame, connection);
             CFRelease(fakeFrame);
             return;
         }
     }
-    %orig;
+    orig_didOutputSampleBuffer(self, _cmd, output, sampleBuffer, connection);
 }
-%end
 
-%hook AVCapturePhotoOutput
-- (void)capturePhotoWithSettings:(AVCapturePhotoSettings *)settings 
-                        delegate:(id<AVCapturePhotoCaptureDelegate>)delegate {
-    %orig;
-}
-%end
+%group VCamHooks
 
-%hook AVCaptureVideoPreviewLayer
-- (void)setSession:(AVCaptureSession *)session {
+%hook AVCaptureVideoDataOutput
+- (void)setSampleBufferDelegate:(id<AVCaptureVideoDataOutputSampleBufferDelegate>)delegate 
+                          queue:(dispatch_queue_t)queue {
+    if (delegate) {
+        Class cls = [delegate class];
+        NSString *clsName = NSStringFromClass(cls);
+        SEL sel = @selector(captureOutput:didOutputSampleBuffer:fromConnection:);
+        
+        if (![g_hookedClasses containsObject:clsName] && [cls instancesRespondToSelector:sel]) {
+            [g_hookedClasses addObject:clsName];
+            MSHookMessageEx(cls, sel, (IMP)hooked_didOutputSampleBuffer, (IMP *)&orig_didOutputSampleBuffer);
+        }
+    }
     %orig;
 }
 %end
@@ -245,18 +247,12 @@ static void handleTapGesture(UITapGestureRecognizer *gesture) {
 
 %ctor {
     @autoreleasepool {
-        g_pickerDelegate = [[VCamImagePickerControllerDelegate alloc] init];
-        
         NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier];
-        if (![bundleID isEqualToString:@"com.apple.springboard"]) {
-            %init(VCamHooks);
+        if ([bundleID isEqualToString:@"com.apple.springboard"]) {
+            return; // 桌面不再加载多余悬浮球
         }
         
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), 
-            dispatch_get_main_queue(), ^{
-                @autoreleasepool {
-                    setupFloatButton();
-                }
-            });
-    }
-}
+        g_pickerDelegate = [[VCamImagePickerControllerDelegate alloc] init];
+        g_hookedClasses = [NSMutableSet set];
+        %init(VCamHooks);
+        
